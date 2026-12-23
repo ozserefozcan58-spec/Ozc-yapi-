@@ -1,11 +1,11 @@
 import os, base64, json, secrets, math, logging, unicodedata, time, hashlib, copy, asyncio
 from collections import OrderedDict
-from fastapi import FastAPI, UploadFile, File, HTTPException, Header, Request
+from fastapi import FastAPI, UploadFile, File, HTTPException, Header, Request, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from openai import AsyncOpenAI
 
-VERSION = 'ozc-v166-auto-system'
+VERSION = 'ozc-v167-user-note'
 logger = logging.getLogger('uvicorn.error')
 app = FastAPI(title='OZC Drawing Analyzer', version=VERSION)
 origins = [x.strip() for x in os.getenv('ALLOWED_ORIGINS', '').split(',') if x.strip()]
@@ -269,6 +269,22 @@ def validate_result(result):
             pos['warnings']=warnings
     return result
 
+NOTE_RULE = (' USER NOTE: the user may type a note with the photo (glass, system/series, customer, project, colour, sizes or any job detail). '
+    'When a note is given, treat it as reliable and let it take precedence over the sheet where they conflict; otherwise use only the sheet. '
+    'QUESTIONS: also return top-level "questions": a list (max 6) of short Turkish questions for information that is REQUIRED but readable neither on the sheet nor in the note '
+    '(e.g. an unreadable outside width/height of a position, unknown system or series, unknown glass type). Return [] when nothing required is missing. '
+    'Never ask about something the sheet or the note already answers, and never ask about optional details.')
+
+def note_text(note):
+    note=(note or '').strip()[:2000]
+    return ('\nUSER NOTE (typed by the user, takes precedence over the sheet):\n'+note) if note else '\nNo user note was given; use only the sheet.'
+
+def _sorular(raw, extra=()):
+    out=[]
+    for q in list((raw or {}).get('questions') or [] if isinstance(raw,dict) else [])+list(extra):
+        if isinstance(q,str) and q.strip() and q.strip()[:200] not in out: out.append(q.strip()[:200])
+    return out[:8]
+
 def analysis_model():
     return os.getenv('OPENAI_MODEL','gpt-6-astra').strip() or 'gpt-6-astra'
 
@@ -370,7 +386,8 @@ def health():
 _PUBLIC_USAGE = {}
 
 @app.post('/analyze')
-async def analyze(request: Request, image: UploadFile = File(...), x_ozc_access_key: str | None = Header(default=None)):
+async def analyze(request: Request, image: UploadFile = File(...), note: str = Form(default=''), x_ozc_access_key: str | None = Header(default=None)):
+    note=(note or '').strip()[:2000]
     access_key = os.getenv('OZC_ACCESS_KEY')
     authorized = bool(access_key and x_ozc_access_key and secrets.compare_digest(x_ozc_access_key, access_key))
     if not authorized:
@@ -394,7 +411,7 @@ async def analyze(request: Request, image: UploadFile = File(...), x_ozc_access_
         raise HTTPException(415, 'JPEG, PNG or WEBP required')
     content = await image.read(10*1024*1024+1)
     if len(content)>10*1024*1024: raise HTTPException(413, 'Maximum image size 10MB')
-    cache_key = hashlib.sha256(content + (image.content_type + analysis_model() + VERSION + INSTRUCTIONS + (access_key or '') + key).encode()).hexdigest()
+    cache_key = hashlib.sha256(content + (image.content_type + analysis_model() + VERSION + INSTRUCTIONS + note + (access_key or '') + key).encode()).hexdigest()
     cached = cached_analysis(cache_key)
     if cached is not None:
         return cached
@@ -403,14 +420,15 @@ async def analyze(request: Request, image: UploadFile = File(...), x_ozc_access_
     stage='initial_analysis'
     review_reason=None
     try:
-        messages=[{'role':'system','content':INSTRUCTIONS},
-                  {'role':'user','content':[{'type':'text','text':'Read every position, including opening symbols, binili kanat and local Aldoks labels. Return the complete JSON schema. Independently trace each fixed bottom and include bottom_evidence=single_line/paired_lines/unclear for EACH position. Every opening piece must include its own opening_symbol.'},
+        messages=[{'role':'system','content':INSTRUCTIONS+NOTE_RULE},
+                  {'role':'user','content':[{'type':'text','text':'Read every position, including opening symbols, binili kanat and local Aldoks labels. Return the complete JSON schema. Independently trace each fixed bottom and include bottom_evidence=single_line/paired_lines/unclear for EACH position. Every opening piece must include its own opening_symbol.'+note_text(note)},
                                             {'type':'image_url','image_url':{'url':url,'detail':'original' if analysis_model().startswith('gpt-6') else 'high'}}]}]
         async with AsyncOpenAI(api_key=key, timeout=110, max_retries=0) as client:
             deadline=time.monotonic()+210
             async def request_analysis(review=False):
                 return await complete_analysis_json(client,messages,analysis_attempts,'review' if review else 'initial',deadline,review)
             raw = await request_analysis()
+            soru_kaynak=raw
             stage='initial_validation'
             review_reason=None
             try:
@@ -436,6 +454,7 @@ async def analyze(request: Request, image: UploadFile = File(...), x_ozc_access_
                     ' Mentally rotate if needed. Return FULL corrected JSON with all dimensions, mullions, transoms, series and bottom_profile. Include opening_symbol on each real opening. Preserve real openings. Return bottom_evidence for each position: paired_lines requires etek, single_line requires kasa, unclear requires null. Count only hand-drawn strokes at that position fixed bottom, ignoring printed grid lines. A band only beside a door still counts. Do not copy evidence between positions. Do not invent evidence.'}]})
                 stage='review_analysis'
                 reviewed=await request_analysis(review=True)
+                soru_kaynak=reviewed
                 stage='review_validation'
                 result = validate_result(reviewed)
             # Focused visual leaf count: do not ask the model to regenerate layout.
@@ -476,6 +495,7 @@ async def analyze(request: Request, image: UploadFile = File(...), x_ozc_access_
                     # Supplemental counting must not discard a valid whole drawing.
                     result.setdefault('warnings',[]).append('Ek kanat sayısı kontrolü tamamlanamadı; tek/binili seçimini önizlemede kontrol edin.')
         result=validate_result(result)
+        result['questions']=_sorular(soru_kaynak,['P'+str(i+1)+' dış ölçüsü (en × yükseklik) kaç cm?' for i,p in enumerate(result['positions']) if p.get('width') is None or p.get('height') is None])
         response_payload = {'result':result,'analyzer_version':VERSION,'diagnostics':{'cache_hit':False,'attempts':[a for a in analysis_attempts if a['stage']=='leaf_count_audit']}}
         # Do not reuse a result whose supplemental visual check failed.
         if not any('Ek kanat sayısı kontrolü tamamlanamadı' in str(w) for w in result.get('warnings', [])):
@@ -590,6 +610,7 @@ def validate_seri(raw):
         if w is None or q['height'] is None: q['warnings'].append('Dış ölçü okunamadı; ölçüyü elle girin.')
         out['positions'].append(q)
     if not out['positions']: raise ValueError('Fotoğrafta poz bulunamadı')
+    out['questions']=_sorular(raw,[(q['name'] or 'P'+str(i+1))+' dış ölçüsü (en × yükseklik) kaç cm?' for i,q in enumerate(out['positions']) if q['width'] is None or q['height'] is None])
     return out
 
 def validate_balkon(raw):
@@ -618,6 +639,7 @@ def validate_balkon(raw):
         out['balconies'].append({'name':_txt(b.get('name'),60),'type':b.get('type') if b.get('type') in _BALKON_TYPES else None,
                                  'quantity':int(_num(b.get('quantity'),1,100) or 1),'faces':faces,'warnings':_warn(b.get('warnings')),'note':_txt(b.get('note'),300)})
     if not out['balconies']: raise ValueError('Fotoğrafta cam balkon cephesi bulunamadı')
+    out['questions']=_sorular(raw,['Cephe ölçüleri (en ve yükseklik) okunamadı; her cephenin ölçüsü kaç cm?'] if any(f['width'] is None or f['height'] is None for b in out['balconies'] for f in b['faces']) else [])
     return out
 
 _FAMILIES={'seri':(SERI_INSTRUCTIONS,validate_seri,'Read every position of this sheet. Return the complete JSON schema.'),
@@ -644,7 +666,8 @@ def _public_access_check(request, x_ozc_access_key):
     return access_key
 
 @app.post('/analyze-system')
-async def analyze_system(request: Request, image: UploadFile = File(...), family: str = Form(...), x_ozc_access_key: str | None = Header(default=None)):
+async def analyze_system(request: Request, image: UploadFile = File(...), family: str = Form(...), note: str = Form(default=''), x_ozc_access_key: str | None = Header(default=None)):
+    note=(note or '').strip()[:2000]
     if family not in _FAMILIES and family!='auto': raise HTTPException(422,'family seri, balkon veya auto olmalı')
     access_key=_public_access_check(request,x_ozc_access_key)
     key=os.getenv('OPENAI_API_KEY')
@@ -658,7 +681,7 @@ async def analyze_system(request: Request, image: UploadFile = File(...), family
         try:
             async with AsyncOpenAI(api_key=key,timeout=60,max_retries=0) as client:
                 r=await client.chat.completions.create(model=analysis_model(),response_format={'type':'json_object'},**completion_options(2000),timeout=55,
-                    messages=[{'role':'system','content':SINIF_INSTRUCTIONS},{'role':'user','content':[{'type':'text','text':'Which module reads this sheet?'},{'type':'image_url','image_url':{'url':url,'detail':'high'}}]}])
+                    messages=[{'role':'system','content':SINIF_INSTRUCTIONS},{'role':'user','content':[{'type':'text','text':'Which module reads this sheet? A system word in the user note counts like a handwritten system word.'+note_text(note)},{'type':'image_url','image_url':{'url':url,'detail':'high'}}]}])
             sinif=json.loads(r.choices[0].message.content) if r.choices and r.choices[0].finish_reason=='stop' else {}
         except Exception as exc:
             raise HTTPException(502,analysis_error(exc))
@@ -668,13 +691,13 @@ async def analyze_system(request: Request, image: UploadFile = File(...), family
             return {'family':'c60','result':None,'classification':{'system_label':_txt(sinif.get('system_label'),40),'reason':_txt(sinif.get('reason'),200)},'analyzer_version':VERSION}
         family=fam
     instructions,validator,prompt=_FAMILIES[family]
-    cache_key=hashlib.sha256(content+(family+image.content_type+analysis_model()+VERSION+instructions+(access_key or '')+key).encode()).hexdigest()
+    cache_key=hashlib.sha256(content+(family+image.content_type+analysis_model()+VERSION+instructions+note+(access_key or '')+key).encode()).hexdigest()
     cached=cached_analysis(cache_key)
     if cached is not None: return cached
     attempts=[]
     try:
-        messages=[{'role':'system','content':instructions},
-                  {'role':'user','content':[{'type':'text','text':prompt},{'type':'image_url','image_url':{'url':url,'detail':'original' if analysis_model().startswith('gpt-6') else 'high'}}]}]
+        messages=[{'role':'system','content':instructions+NOTE_RULE},
+                  {'role':'user','content':[{'type':'text','text':prompt+note_text(note)},{'type':'image_url','image_url':{'url':url,'detail':'original' if analysis_model().startswith('gpt-6') else 'high'}}]}]
         async with AsyncOpenAI(api_key=key,timeout=110,max_retries=0) as client:
             deadline=time.monotonic()+210
             raw=await complete_analysis_json(client,messages,attempts,family,deadline)
