@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from openai import AsyncOpenAI
 
-VERSION = 'ozc-v162-service-retry'
+VERSION = 'ozc-v166-auto-system'
 logger = logging.getLogger('uvicorn.error')
 app = FastAPI(title='OZC Drawing Analyzer', version=VERSION)
 origins = [x.strip() for x in os.getenv('ALLOWED_ORIGINS', '').split(',') if x.strip()]
@@ -37,7 +37,7 @@ Written record dimensions have priority over sketch proportions. Inspect dimensi
 Opening evidence audit is REQUIRED on EVERY opening piece: leaf_count=1 or 2, floor_opening=true or false, fixed_sill_below=true or false, has_transom=true or false. Count the actual long chevrons independently of kind. Two opposing chevrons in ONE structural bay require leaf_count=2 and opening_symbol=double_chevron even if they do not meet as an X. An opening reaching the bottom with no horizontal fixed threshold requires floor_opening=true and fixed_sill_below=false; a sill only in the NEIGHBORING fixed bay does not make it a window. A rectangle above those chevrons requires has_transom=true and an hh above that bay. Do not use the top of the outer frame as the leaf top when a transom line exists. Missing door height stays null, so the app applies 220 cm. Classify each opening afresh from the photo, not from its previous kind.
 Sideways notebook audit: rotate the entire sheet until the printed notebook heading and handwritten notes are upright. A horizontal dimension BELOW the rectangle is width; a vertical dimension beside it is height. For example a wide shallow three-bay window labelled 214.2 below and 47.6 beside it is width=214.2 height=47.6, never the reverse. Do not divide these values by ten. Outside height labels are NEVER divider offsets. A three-bay sketch with one chevron in EACH bay has TWO vertical records and THREE separate sash pieces, one per bay; opposing chevrons separated by a structural divider are NOT a doubleSash. Draw X symbols only as their own opening evidence, do not spread their classification to neighboring bays. A shallow window with a continuous lower frame is not a floor door. Every audited sash bay MUST have its own piece; do not omit openings to satisfy validation.
 Mixed Aldoks caption: 'dar seri aldoks orta kayitlar tam seri' means system=aldoks, system_series=yarim, record_series=tam. 'tam seri' modifies records only here, not frame or sash. Keep record_series at position level and propagate a clearly shared group caption across its group. record_series may be tam, yarim or null.
-Before returning check: all labeled Aldoks positions have their own system; every opening symbol has an opening piece; double leaves are typed double/doubleSash; transoms remain fixed; only written outside dimensions become actual measurements.'''
+CUSTOMER AND PROJECT: customer is the HANDWRITTEN customer/firm name (after 'Müşteri Adı', or a name such as 'REM YAPI' written among the notes); project is the handwritten job description such as 'bodrum doğraması'. IGNORE everything PRINTED on the stationery: shop logos and names (e.g. a kapı market letterhead), printed addresses, phone numbers, e-mails and form labels. Never use the paper's printed firm as the customer. GLASS: return glass only when it is written (e.g. '4+16+4', 'ısıcam', 'lamine', 'füme', 'jaluzi'); otherwise null so the app asks the user. HANDWRITTEN NOTES: also return top-level notes={frame_face_cm (written 'kasa 4cm' -> 4), mullion_face_cm (orta kayıt), color (e.g. 'antrasit gri'), glass (written glass), other (remaining note lines verbatim Turkish)}. Never invent notes. Before returning check: all labeled Aldoks positions have their own system; every opening symbol has an opening piece; double leaves are typed double/doubleSash; transoms remain fixed; only written outside dimensions become actual measurements.'''
 
 ALLOWED = {'v','h','hv','hh','door','double','sash','doubleSash'}
 def canonical_piece(piece):
@@ -365,7 +365,7 @@ def save_analysis(cache_key, value):
 
 @app.get('/health')
 def health():
-    return {'status':'ok','analyzer_version':VERSION,'diagnostics_version':'v159','model':analysis_model(),'capabilities':['opening_symbols','per_position_system','schematic_bounds','system_minimum_sizes','complete_response_retry']}
+    return {'status':'ok','analyzer_version':VERSION,'diagnostics_version':'v159','model':analysis_model(),'capabilities':['opening_symbols','per_position_system','schematic_bounds','system_minimum_sizes','complete_response_retry','system_families','auto_system']}
 
 _PUBLIC_USAGE = {}
 
@@ -486,6 +486,212 @@ async def analyze(request: Request, image: UploadFile = File(...), x_ozc_access_
         if isinstance(exc,(ValueError,json.JSONDecodeError)):
             return JSONResponse(status_code=502,content={'detail':detail,'analyzer_version':VERSION,'diagnostics':{'stage':stage,'review_reason':review_reason,'attempts':analysis_attempts}})
         raise HTTPException(502, detail)
+
+# ===================== V163: Sistem Serisi / RST 116 / Cam balkon fotoğraf analizi =====================
+# /analyze mevcut C60/Aldoks akışı hiç değişmedi. Yeni sistemler ayrı uç noktada: /analyze-system (family=seri|balkon).
+from fastapi import Form
+
+SERI_INSTRUCTIONS = '''You read Turkish hand-drawn aluminium joinery sheets for the RESCARA "Sistem Serisi": hinged windows/doors (RWT 64, RWT 55+) and lift-slide sliding doors (RST 116). Return JSON only.
+Read ALL positions in visual order (left to right, top to bottom). Ignore stock totals, price notes and crossed-out values (use the uncrossed latest value).
+Rotate sideways photos mentally so captions are upright. width = written horizontal OUTSIDE dimension, height = written vertical OUTSIDE dimension, in CENTIMETERS. Never derive dimensions from sketch proportions; unreadable -> null + Turkish warning.
+Top-level keys: customer, project, system ("rwt64"/"rwt55"/"rst116"/null from captions like "RWT 64", "64'lük", "55", "RST", "sürme"), glass (string or null), positions, warnings (Turkish strings).
+Top-level also: notes (sheet-wide notes, see below). Each position: notes, name (caption like "P1" or null), kind ("hinged" or "sliding"), system (rwt64/rwt55/rst116/null), width, height, left_height, right_height, sloped_top (true/false), bottom ("kasa"/"etek"/null), columns (hinged only), sliding (sliding only), warnings, note.
+HINGED positions (kind=hinged): describe the frame as COLUMNS (structural bays left to right, separated by full-height vertical mullions). Each column: width_cm (the written bay width or axis distance if actually written, otherwise null), panes (top to bottom, separated by horizontal mullions inside that column). Each pane: type, height_cm (written height of that pane/record distance if actually written, else null), hinge ("left"/"right"/null).
+Pane type values: "fixed" (unmarked rectangle = fixed glass), "sash" (one chevron/triangle on its side = side-hung opening window), "tilt_turn" (side chevron PLUS a second chevron with apex at top or bottom = çift açılım), "vent" (only a chevron whose apex is at top or bottom edge = vasistas), "door" (single leaf reaching the floor with no sill below), "double_sash" (two opposing chevrons in ONE pane, window = binili kanat), "double_door" (two opposing chevrons reaching the floor = binili kapı).
+Hinge side: chevron lines start at the HINGE side corners and meet (apex) at the HANDLE side. Apex on the left => hinge "right"; apex on the right => hinge "left". For fixed/vent/double types hinge=null.
+Short diagonal dimension ticks and outside arrows are NOT opening symbols. A rectangle above a door is a fixed transom pane in the same column. A one-column window with no mullions has one column with one pane.
+SLIDING positions (kind=sliding, typical for RST 116 / "sürme"/"kayar"): sliding={shape, fixed_side, top_fixed, top_fixed_height_cm}. shape values: "1f1s" (1 fixed + 1 sliding), "2s" (2 sliding), "3s" (3 sliding), "4s" (4 sliding, opening from the center), "2f2s" (2 fixed outside + 2 sliding center), "2f1s" (2 fixed + 1 sliding center). Arrows (→ ←) or the word "sabit" mark leaves; a leaf without an arrow marked sabit/S is fixed. fixed_side = "left"/"right" for 1f1s, else null. top_fixed=true when a separate fixed glass band runs above the sliding leaves; top_fixed_height_cm only if written.
+CUSTOMER AND PROJECT: customer is the HANDWRITTEN customer/firm name (after 'Müşteri Adı', or a name such as 'REM YAPI' written among the notes); project is the handwritten job description such as 'bodrum doğraması'. IGNORE everything PRINTED on the stationery: shop logos and names (e.g. a kapı market letterhead), printed addresses, phone numbers, e-mails and form labels. Never use the paper's printed firm as the customer. GLASS: return glass only when it is written (e.g. '4+16+4', 'ısıcam', 'lamine', 'füme', 'jaluzi'); otherwise null so the app asks the user. HANDWRITTEN NOTES are essential: the drawings of all systems look alike, the craftsman writes the system and profiles as text. Read every note on the sheet (also below or beside drawings) and return them in notes. A note under/next to one drawing belongs to that position (position.notes); a note for the whole sheet goes to top-level notes. notes={system_label (exact words like "RWT 64", "64'lük", "RWT 55", "C60", "RST", or null), frame_face_cm (number written for kasa, e.g. "kasa 4cm" -> 4), mullion_face_cm (orta kayıt / kayıt), sash_face_cm (kanat), door_face_cm (kapı kanadı), profile_codes (written profile codes like T64F07, T64M13, ANT55V02), door_threshold ("esiksiz"/"esikli"/null from "eşiksiz"/"eşikli"), bottom_etek (true when "alt etek", "etekli" is written; false when "etek yok"; else null), color (written colour such as "antrasit gri", "beyaz", or null), other (list of remaining note lines, verbatim Turkish)}. Numbers in notes are centimetres unless "mm" is written. Use the uncrossed value. Never invent notes. Set position.system from notes when a system label is written.
+Before returning check: every position has kind; hinged positions have at least one column with at least one pane; widths of columns are only written values; Turkish warnings for anything uncertain.'''
+
+BALKON_INSTRUCTIONS = '''You read Turkish hand-drawn balcony glazing sketches (cam balkon) and guillotine glass systems (giyotin). Return JSON only.
+A balcony is drawn as a plan or elevation of one or more FACES (cephe) connected at corners. Read faces in order from left to right (or along the drawn plan path).
+For each face read: width (written horizontal length in CENTIMETERS), height (written height in cm; if one height is written for the whole balcony apply it to every face), panels (number of glass panels if written or clearly drawn, else null), angle_to_next ("wall" for the last face or a face ending at a wall; 90 or 135 when the corner to the NEXT face is written or clearly a right/obtuse corner; other written degrees as a number), opening_direction ("left"/"right"/null if arrows show where panels stack).
+System from captions: "katlanır"/"katlanır cam balkon"/"isicam katlanır" -> fold; "sürme" -> slide; "giyotin" -> guillotine. Glass: "ısıcam"/"çift cam"/"isicam" -> double, otherwise single. Return type as one of fold-single, fold-double, slide-single, slide-double, guillotine-single, guillotine-double, or null if unknown.
+Never derive dimensions from drawing proportions; unreadable -> null and a Turkish warning. Use the uncrossed latest value of corrected numbers. Convert mm to cm only when the unit is clearly mm.
+CUSTOMER AND PROJECT: customer is the HANDWRITTEN customer/firm name (after 'Müşteri Adı', or a name such as 'REM YAPI' written among the notes); project is the handwritten job description such as 'bodrum doğraması'. IGNORE everything PRINTED on the stationery: shop logos and names (e.g. a kapı market letterhead), printed addresses, phone numbers, e-mails and form labels. Never use the paper's printed firm as the customer. GLASS: return glass only when it is written (e.g. '4+16+4', 'ısıcam', 'lamine', 'füme', 'jaluzi'); otherwise null so the app asks the user. Notes: return top-level notes={system_label, color (profile colour e.g. 'antrasit gri'), glass (written glass type/colour e.g. 'füme', 'şeffaf', 'ısıcam'), other (remaining note lines verbatim)}. Never invent notes.
+Top-level keys: customer, project, notes, balconies (list, one per separate balcony drawing, usually one), warnings (Turkish strings).
+Each balcony: name, type, quantity (written adet, default 1), faces (list as above), warnings, note.'''
+
+_SERI_TYPES={'fixed','sash','tilt_turn','vent','door','double_sash','double_door'}
+_SURME_SHAPES={'1f1s','2s','3s','4s','2f2s','2f1s'}
+_BALKON_TYPES={'fold-single','fold-double','slide-single','slide-double','guillotine-single','guillotine-double'}
+
+def _num(v,lo,hi):
+    try:
+        x=float(str(v).replace(',','.'))
+    except Exception:
+        return None
+    if not math.isfinite(x) or x<lo or x>hi: return None
+    return round(x,1)
+
+def _txt(v,n=120):
+    return str(v).strip()[:n] if isinstance(v,(str,int,float)) and str(v).strip() else None
+
+def _warn(lst):
+    return [str(w)[:300] for w in lst if isinstance(w,(str,int,float))][:20] if isinstance(lst,list) else []
+
+def _notlar(n):
+    if not isinstance(n,dict): return {}
+    o={'system_label':_txt(n.get('system_label'),40),'frame_face_cm':_num(n.get('frame_face_cm'),0.5,30),'mullion_face_cm':_num(n.get('mullion_face_cm'),0.5,30),
+       'sash_face_cm':_num(n.get('sash_face_cm'),0.5,30),'door_face_cm':_num(n.get('door_face_cm'),0.5,30),
+       'profile_codes':[str(c).replace(' ','').upper()[:20] for c in (n.get('profile_codes') or []) if isinstance(c,str) and c.strip()][:20] if isinstance(n.get('profile_codes'),list) else [],
+       'door_threshold':n.get('door_threshold') if n.get('door_threshold') in ('esiksiz','esikli') else None,
+       'bottom_etek':n.get('bottom_etek') if isinstance(n.get('bottom_etek'),bool) else None,
+       'color':_txt(n.get('color'),40),'other':_warn(n.get('other'))}
+    return {k:v for k,v in o.items() if v not in (None,[],'')}
+
+def _sistem_etiket(lbl):
+    t=(lbl or '').lower().replace(' ','')
+    if 'rst' in t or '116' in t: return 'rst116'
+    if '55' in t: return 'rwt55'
+    if '64' in t: return 'rwt64'
+    return None
+
+def validate_seri(raw):
+    if not isinstance(raw,dict): raise ValueError('Analiz yanıtı JSON nesnesi değil')
+    sysv=lambda v: v if v in ('rwt64','rwt55','rst116') else None
+    out={'customer':_txt(raw.get('customer')),'project':_txt(raw.get('project')),'system':sysv(raw.get('system')),'glass':_txt(raw.get('glass'),60),'warnings':_warn(raw.get('warnings')),'notes':_notlar(raw.get('notes')),'positions':[]}
+    if not out['system']: out['system']=_sistem_etiket(out['notes'].get('system_label'))
+    pos=raw.get('positions')
+    if not isinstance(pos,list) or not pos: raise ValueError('Fotoğrafta poz bulunamadı')
+    for i,p in enumerate(pos[:40]):
+        if not isinstance(p,dict): continue
+        w=_num(p.get('width'),20,1500); h=_num(p.get('height'),20,1000)
+        lh=_num(p.get('left_height'),20,1000) or h; rh=_num(p.get('right_height'),20,1000) or h
+        q={'name':_txt(p.get('name'),20),'system':sysv(p.get('system')),'width':w,'height':max([x for x in (h,lh,rh) if x] or [None]) if (h or lh or rh) else None,
+           'left_height':lh,'right_height':rh,'sloped_top':bool(lh and rh and abs(lh-rh)>0.05),
+           'bottom':p.get('bottom') if p.get('bottom') in ('kasa','etek') else None,'warnings':_warn(p.get('warnings')),'note':_txt(p.get('note'),300),'notes':_notlar(p.get('notes'))}
+        if not q['system']: q['system']=_sistem_etiket(q['notes'].get('system_label'))
+        kind='sliding' if p.get('kind')=='sliding' or q['system']=='rst116' else 'hinged'
+        q['kind']=kind
+        if kind=='sliding':
+            s=p.get('sliding') if isinstance(p.get('sliding'),dict) else {}
+            shape=s.get('shape') if s.get('shape') in _SURME_SHAPES else None
+            if not shape: q['warnings'].append('Sürme şekli okunamadı; 1 sabit + 1 kayar varsayıldı, kontrol edin.')
+            q['sliding']={'shape':shape or '1f1s','fixed_side':s.get('fixed_side') if s.get('fixed_side') in ('left','right') else 'left',
+                          'top_fixed':s.get('top_fixed') is True,'top_fixed_height_cm':_num(s.get('top_fixed_height_cm'),10,300)}
+        else:
+            cols=[]
+            for c in (p.get('columns') if isinstance(p.get('columns'),list) else [])[:12]:
+                if not isinstance(c,dict): continue
+                panes=[]
+                for pn in (c.get('panes') if isinstance(c.get('panes'),list) else [])[:8]:
+                    if not isinstance(pn,dict): continue
+                    t=pn.get('type') if pn.get('type') in _SERI_TYPES else 'fixed'
+                    hg=pn.get('hinge') if pn.get('hinge') in ('left','right') else None
+                    if t in ('sash','tilt_turn','door') and not hg: hg='right'
+                    panes.append({'type':t,'height_cm':_num(pn.get('height_cm'),10,1000),'hinge':hg})
+                cols.append({'width_cm':_num(c.get('width_cm'),10,1500),'panes':panes or [{'type':'fixed','height_cm':None,'hinge':None}]})
+            if not cols:
+                cols=[{'width_cm':None,'panes':[{'type':'fixed','height_cm':None,'hinge':None}]}]
+                q['warnings'].append('Bölme yapısı okunamadı; tek sabit cam olarak aktarıldı.')
+            q['columns']=cols
+        if w is None or q['height'] is None: q['warnings'].append('Dış ölçü okunamadı; ölçüyü elle girin.')
+        out['positions'].append(q)
+    if not out['positions']: raise ValueError('Fotoğrafta poz bulunamadı')
+    return out
+
+def validate_balkon(raw):
+    if not isinstance(raw,dict): raise ValueError('Analiz yanıtı JSON nesnesi değil')
+    n=raw.get('notes') if isinstance(raw.get('notes'),dict) else {}
+    out={'customer':_txt(raw.get('customer')),'project':_txt(raw.get('project')),'warnings':_warn(raw.get('warnings')),'balconies':[],
+         'notes':{k:v for k,v in {'system_label':_txt(n.get('system_label'),40),'color':_txt(n.get('color'),40),'glass':_txt(n.get('glass'),60),'other':_warn(n.get('other'))}.items() if v not in (None,[],'')}}
+    bl=raw.get('balconies')
+    if not isinstance(bl,list) or not bl: raise ValueError('Fotoğrafta cam balkon cephesi bulunamadı')
+    for b in bl[:10]:
+        if not isinstance(b,dict): continue
+        faces=[]
+        for f in (b.get('faces') if isinstance(b.get('faces'),list) else [])[:12]:
+            if not isinstance(f,dict): continue
+            a=f.get('angle_to_next'); ang='wall'; custom=120
+            if a in (90,'90'): ang='90'
+            elif a in (135,'135'): ang='135'
+            elif _num(a,1,359): ang='custom'; custom=_num(a,1,359)
+            faces.append({'width':_num(f.get('width'),30,2000),'height':_num(f.get('height'),30,600),'panels':int(_num(f.get('panels'),1,40)) if _num(f.get('panels'),1,40) else None,
+                          'angle':ang,'custom':custom,'opening_direction':f.get('opening_direction') if f.get('opening_direction') in ('left','right') else None})
+        if not faces: continue
+        faces[-1]['angle']='wall'
+        hs=[f['height'] for f in faces if f['height']]
+        for f in faces:
+            if f['height'] is None and hs: f['height']=hs[0]
+        out['balconies'].append({'name':_txt(b.get('name'),60),'type':b.get('type') if b.get('type') in _BALKON_TYPES else None,
+                                 'quantity':int(_num(b.get('quantity'),1,100) or 1),'faces':faces,'warnings':_warn(b.get('warnings')),'note':_txt(b.get('note'),300)})
+    if not out['balconies']: raise ValueError('Fotoğrafta cam balkon cephesi bulunamadı')
+    return out
+
+_FAMILIES={'seri':(SERI_INSTRUCTIONS,validate_seri,'Read every position of this sheet. Return the complete JSON schema.'),
+           'balkon':(BALKON_INSTRUCTIONS,validate_balkon,'Read every balcony face of this sheet. Return the complete JSON schema.')}
+
+SINIF_INSTRUCTIONS='''Classify a Turkish hand-drawn aluminium joinery sheet into the drawing module that must read it. Return JSON only: {"family":"c60"|"seri"|"balkon","system_label":string|null,"reason":short Turkish}.
+Decide FIRST by handwritten system words: "C60", "RW60", "Aldoks", "dar seri", "tam seri", "yarım seri" -> c60. "RWT", "RWT 64", "RWT 55", "64'lük", "55'lik", "RST", "RST 116", "Rescara", "Yavuz" -> seri. "cam balkon", "katlanır", "giyotin", "balkon" -> balkon.
+Without a system word: a plan or elevation of several connected balcony faces with panel counts or corner angles -> balkon; lift-slide sliding doors marked with arrows only -> seri; ordinary hinged windows/doors/fixed glazing -> c60.
+Ignore printed stationery (letterheads, shop names, addresses).'''
+
+def _public_access_check(request, x_ozc_access_key):
+    access_key=os.getenv('OZC_ACCESS_KEY')
+    if access_key and x_ozc_access_key and secrets.compare_digest(x_ozc_access_key,access_key): return access_key
+    if request.headers.get('origin','').rstrip('/')!='https://ozc-yapi.onrender.com':
+        raise HTTPException(403,'Please use the OZC web app')
+    day=int(time.time()//86400)
+    ip=request.headers.get('x-forwarded-for','').split(',')[0].strip() or (request.client.host if request.client else 'unknown')
+    for k in list(_PUBLIC_USAGE):
+        if k[0]!=day: _PUBLIC_USAGE.pop(k,None)
+    gk=(day,'*'); ik=(day,ip)
+    if _PUBLIC_USAGE.get(ik,0)>=10 or _PUBLIC_USAGE.get(gk,0)>=100:
+        raise HTTPException(429,'Günlük ücretsiz analiz sınırına ulaşıldı')
+    _PUBLIC_USAGE[ik]=_PUBLIC_USAGE.get(ik,0)+1; _PUBLIC_USAGE[gk]=_PUBLIC_USAGE.get(gk,0)+1
+    return access_key
+
+@app.post('/analyze-system')
+async def analyze_system(request: Request, image: UploadFile = File(...), family: str = Form(...), x_ozc_access_key: str | None = Header(default=None)):
+    if family not in _FAMILIES and family!='auto': raise HTTPException(422,'family seri, balkon veya auto olmalı')
+    access_key=_public_access_check(request,x_ozc_access_key)
+    key=os.getenv('OPENAI_API_KEY')
+    if not key: raise HTTPException(503,'OPENAI_API_KEY not configured')
+    if image.content_type not in ('image/jpeg','image/png','image/webp'): raise HTTPException(415,'JPEG, PNG or WEBP required')
+    content=await image.read(10*1024*1024+1)
+    if len(content)>10*1024*1024: raise HTTPException(413,'Maximum image size 10MB')
+    url='data:'+image.content_type+';base64,'+base64.b64encode(content).decode()
+    sinif=None
+    if family=='auto':
+        try:
+            async with AsyncOpenAI(api_key=key,timeout=60,max_retries=0) as client:
+                r=await client.chat.completions.create(model=analysis_model(),response_format={'type':'json_object'},**completion_options(2000),timeout=55,
+                    messages=[{'role':'system','content':SINIF_INSTRUCTIONS},{'role':'user','content':[{'type':'text','text':'Which module reads this sheet?'},{'type':'image_url','image_url':{'url':url,'detail':'high'}}]}])
+            sinif=json.loads(r.choices[0].message.content) if r.choices and r.choices[0].finish_reason=='stop' else {}
+        except Exception as exc:
+            raise HTTPException(502,analysis_error(exc))
+        fam=sinif.get('family') if isinstance(sinif,dict) else None
+        if fam not in ('c60','seri','balkon'): fam='c60'
+        if fam=='c60':
+            return {'family':'c60','result':None,'classification':{'system_label':_txt(sinif.get('system_label'),40),'reason':_txt(sinif.get('reason'),200)},'analyzer_version':VERSION}
+        family=fam
+    instructions,validator,prompt=_FAMILIES[family]
+    cache_key=hashlib.sha256(content+(family+image.content_type+analysis_model()+VERSION+instructions+(access_key or '')+key).encode()).hexdigest()
+    cached=cached_analysis(cache_key)
+    if cached is not None: return cached
+    attempts=[]
+    try:
+        messages=[{'role':'system','content':instructions},
+                  {'role':'user','content':[{'type':'text','text':prompt},{'type':'image_url','image_url':{'url':url,'detail':'original' if analysis_model().startswith('gpt-6') else 'high'}}]}]
+        async with AsyncOpenAI(api_key=key,timeout=110,max_retries=0) as client:
+            deadline=time.monotonic()+210
+            raw=await complete_analysis_json(client,messages,attempts,family,deadline)
+        result=validator(raw)
+        payload={'result':result,'family':family,'analyzer_version':VERSION,'diagnostics':{'cache_hit':False}}
+        if sinif is not None: payload['classification']={'system_label':_txt(sinif.get('system_label'),40),'reason':_txt(sinif.get('reason'),200)}
+        save_analysis(cache_key,payload)
+        return payload
+    except HTTPException:
+        raise
+    except Exception as exc:
+        detail=analysis_error(exc)
+        if isinstance(exc,(ValueError,json.JSONDecodeError)):
+            return JSONResponse(status_code=502,content={'detail':detail,'analyzer_version':VERSION,'family':family})
+        raise HTTPException(502,detail)
+# ===================== V163 sonu =====================
+
 from pathlib import Path
 from fastapi.responses import HTMLResponse, Response
 import struct, zlib
