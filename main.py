@@ -771,6 +771,26 @@ self.addEventListener('fetch', event => {
 });"""
     return Response(script, media_type="application/javascript", headers={"Cache-Control":"no-cache", "Service-Worker-Allowed":"/"})
 
+@app.get("/ustam.webmanifest")
+def ustam_manifest():
+    return JSONResponse({
+        "name": "USTAM · ÖZC Yapı", "short_name": "USTAM", "id": "/ustam", "start_url": "/ustam", "scope": "/ustam",
+        "display": "standalone", "background_color": "#f3f6f8", "theme_color": "#123b50",
+        "icons": [{"src": "/pwa-icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+                  {"src": "/pwa-icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}]
+    }, headers={"Cache-Control": "public, max-age=3600"})
+
+@app.get("/ustam")
+async def ustam_sayfa():
+    # USTAM web sürümü: aynı adresten açıldığı için tarayıcı kayıtları (projeler, fiyatlar) kalıcıdır. Erişim anahtarı dosyada yoktur.
+    html = (Path(__file__).resolve().parent / "ustam.html").read_text(encoding="utf-8")
+    head = ('<link rel="manifest" href="/ustam.webmanifest"><link rel="icon" type="image/png" href="/pwa-icon-192.png">')
+    html = html.replace("</head>", head + "</head>", 1)
+    sw = ('<script>if ("serviceWorker" in navigator) {window.addEventListener("load", function() {'
+          'navigator.serviceWorker.register("/sw.js", {scope:"/"}).catch(console.warn);});}</script>')
+    html = html[::-1].replace("</body>"[::-1], (sw + "</body>")[::-1], 1)[::-1]
+    return HTMLResponse(html, headers={"Cache-Control":"no-cache, must-revalidate"})
+
 @app.get("/")
 async def ana_sayfa():
     html = (Path(__file__).resolve().parent / "index.html").read_text(encoding="utf-8")
