@@ -807,3 +807,45 @@ async def ana_sayfa():
         html = html.replace("</body>", register_sw + "</body>", 1)
     return HTMLResponse(html, headers={"Cache-Control":"no-cache, must-revalidate"})
 
+
+
+
+@app.get("/ustam/analiz-paneli", include_in_schema=False)
+async def ustam_analiz_paneli():
+    """User-confirmed, quota-limited photo analysis for local USTAM documents."""
+    return HTMLResponse("""<!doctype html><html lang="tr"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{margin:0;font:15px system-ui;color:#164164;text-align:center}button{background:#086f89;color:white;padding:13px;border:none;border-radius:10px;width:100%;font:bold 16px system-ui;cursor:pointer}button:disabled{opacity:.65}p{margin:6px 0 12px}</style>
+<p id="status" role="status">Analiz hazırlanıyor…</p>
+<button type="button" disabled id="send">Fotoğrafı gönder ve analiz et</button>
+<script>
+const button=document.getElementById('send'),label=document.getElementById('status');
+let busy=false;
+addEventListener('message',evt=>{
+ if(busy||evt.source!==parent||parent===window||!['null','file://'].includes(evt.origin)||evt.data?.type!=='USTAM_PHOTO_36'||!evt.ports[0])return;
+ const {file,note,family}=evt.data,port=evt.ports[0];
+ if(!(file instanceof Blob)||file.size>10485760||!['image/jpeg','image/png','image/webp'].includes(file.type)||!['auto','balkon','seri','c60'].includes(family))return;
+ busy=true;
+ label.textContent='Fotoğraf ÖZC sunucusunda işlenecek. Günlük kullanım kotası geçerlidir.';
+ button.disabled=false;
+ button.onclick=async event=>{
+   if(!event.isTrusted||button.disabled)return;
+   button.disabled=true;button.textContent='Analiz ediliyor…';
+   const run=async kind=>{
+    const data=new FormData();data.append('image',file,'foto.'+file.type.split('/')[1]);data.append('note',String(note||'').slice(0,2000));
+    if(kind!=='c60')data.append('family',kind);
+    const r=await fetch(kind==='c60'?'/analyze':'/analyze-system',{method:'POST',body:data,credentials:'omit'});
+    const j=await r.json();
+    if(!r.ok)throw Error(r.status===429?'Günlük analiz kotası doldu.':typeof j.detail==='string'?j.detail:'Analiz tamamlanamadı ('+r.status+').');
+    return j
+   };
+   try{
+    let j=await run(family);
+    if(family==='auto'&&j.family==='c60'&&!j.result){label.textContent='Doğrama ölçüleri okunuyor…';j.result=(await run('c60')).result}
+    if(!j.result)throw Error('Çizim okunamadı. Daha net bir fotoğraf seçin.');
+    port.postMessage({result:j})
+   }catch(e){port.postMessage({error:e.message})}
+ };
+ port.postMessage({ready:true});
+});
+</script></html>""", headers={"Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"})
